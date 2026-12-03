@@ -1,4 +1,4 @@
-> 当前为 V7：原文、新文和操作块都按步骤输入；操作表已改为脚本哈希链，递归状态固定 10 个元素。详细调用顺序和电路规则见 [SCRIPT_STREAM.md](SCRIPT_STREAM.md)，测试结果见 [BENCHMARK_V7.md](BENCHMARK_V7.md)。下文 V6 及更早的完整操作表描述为历史方案。V6 密钥需要重新 setup。
+> 当前为 V10：操作块 128 字节，原文和新文按 16 字节跨步骤打包哈希。设计见 [FILE_DIFF.md](FILE_DIFF.md)，测试见 [BENCHMARK_V10.md](BENCHMARK_V10.md)。下文旧版本的块大小、状态和哈希描述属于历史方案。V9 密钥和证明需要重新生成。
 
 # Nova 私有原文编辑证明
 

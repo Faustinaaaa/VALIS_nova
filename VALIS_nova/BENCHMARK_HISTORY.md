@@ -249,3 +249,15 @@ Nova R1CS：primary 47,445 条约束、47,587 个变量；secondary 10,349 条�
 ## V7 顺序操作块输入
 
 见 [BENCHMARK_V7.md](BENCHMARK_V7.md)：包含时间、约束拆分、内存和 V6 历史对比。
+
+## V8 文本打包哈希
+
+见 [BENCHMARK_V8.md](BENCHMARK_V8.md)：包含时间、约束拆分、内存和 V7 历史对比。
+
+## V9 64 字节操作块
+
+见 [BENCHMARK_V9.md](BENCHMARK_V9.md)：包含时间、约束拆分、内存和 V8 对比。
+
+## V10 128 字节操作块
+
+见 [BENCHMARK_V10.md](BENCHMARK_V10.md)：包含时间、约束拆分、内存及与 32、64 字节块的对比。

@@ -14,8 +14,8 @@ pub(crate) type E2 = VestaEngine;
 pub(crate) type F = <E1 as Engine>::Scalar;
 pub(crate) type Num = AllocatedNum<F>;
 // 所有长度和游标均按原始字节计数，允许非 UTF-8 文件。
-pub(crate) const BLOCK: usize = 32;
-// 每个操作块固定编码为 34 个域元素：[操作类型, 有效长度, 32 个插入字节槽位]。
+pub(crate) const BLOCK: usize = 128;
+// 每个操作块编码为 [操作类型, 有效长度, 128 个插入字节槽位]。
 const ROW: usize = 2 + BLOCK;
 
 pub(crate) fn scalar(n: usize) -> F {
@@ -54,7 +54,7 @@ pub(crate) fn chunks(edits: &[Edit]) -> Vec<Edit> {
 }
 
 /// 在 BLOCK 和约束逻辑固定时，形状由两份文本长度及操作块数决定。
-/// 状态：[三个游标, 原文长度, 新文承诺, 新文链, 脚本承诺, 脚本链, 原文承诺, 原文链]。
+/// 状态：[三个游标, 原文长度, 新文承诺, 新文链, 脚本承诺, 脚本链, 原文承诺, 原文链, 两条流各自的待打包值和长度]。
 /// 原文只分配为私有 witness，不进入递归输入/输出或最终公开证明状态。
 /// 末尾追加目标承诺和动态哈希链；消费的原文字节绑定到公开承诺。
 #[derive(Clone, Debug)]
@@ -118,6 +118,7 @@ impl EditCircuit {
         state.push(F::ZERO);
         state.push(commitment);
         state.push(F::ZERO);
+        state.extend([F::ZERO; 4]); // 原文、新文各自的待打包值与长度
         (circuit, state)
     }
 
@@ -192,7 +193,8 @@ impl EditCircuit {
             && output[0] == scalar(self.old_len)
             && output[1] == scalar(self.new_len)
             && output[2] == scalar(self.steps)
-            && initial[initial.len() - 1] == F::ZERO
+            && initial[9..14].iter().all(|x| *x == F::ZERO)
+            && output[10..14].iter().all(|x| *x == F::ZERO)
             && initial[5] == F::ZERO
             && output[3..5] == initial[3..5]
             && initial[7] == F::ZERO
@@ -200,15 +202,14 @@ impl EditCircuit {
             && output[8] == initial[8]
             && crate::hashchain::script_finish(output[7], self.steps) == initial[6]
             && crate::hashchain::target_finish(output[5], self.new_len) == initial[4]
-            && crate::hashchain::finish(output[output.len() - 1], self.old_len)
-                == initial[initial.len() - 2]
+            && crate::hashchain::finish(output[9], self.old_len) == initial[8]
     }
 }
 
 impl StepCircuit<F> for EditCircuit {
-    /// 新文全文不再进入状态，只有三个承诺、三条链和游标。
+    /// 状态含三个承诺、三条链、游标和跨步打包暂存。
     fn arity(&self) -> usize {
-        10
+        14
     }
 
     /// 为一个编辑块生成 R1CS 约束；不能根据本步操作类型减少或增加约束。
@@ -247,7 +248,7 @@ impl StepCircuit<F> for EditCircuit {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut target_chain = z[5].clone();
-        let mut chain = z[z.len() - 1].clone();
+        let mut chain = z[9].clone();
         for (i, byte) in new.iter().enumerate() {
             enforce_byte(cs.namespace(|| format!("target byte range {i}")), byte)?;
         }
@@ -282,6 +283,35 @@ impl StepCircuit<F> for EditCircuit {
             |lc| lc + z[2].get_variable(),
             |lc| lc + inverse.get_variable(),
             |lc| lc + CS::one() - first.get_variable(),
+        );
+        // 最后一步完成尾组并清空私有暂存，不把原文字节留在公开终态。
+        let last = Num::alloc(cs.namespace(|| "last step"), || {
+            Ok(
+                if z[2].get_value().ok_or(SynthesisError::AssignmentMissing)?
+                    == scalar(self.steps - 1)
+                {
+                    F::ONE
+                } else {
+                    F::ZERO
+                },
+            )
+        })?;
+        let last_inverse = Num::alloc(cs.namespace(|| "last inverse"), || {
+            let d =
+                z[2].get_value().ok_or(SynthesisError::AssignmentMissing)? - scalar(self.steps - 1);
+            Ok(Option::<F>::from(d.invert()).unwrap_or(F::ZERO))
+        })?;
+        cs.enforce(
+            || "last zero",
+            |lc| lc + z[2].get_variable() - (scalar(self.steps - 1), CS::one()),
+            |lc| lc + last.get_variable(),
+            |lc| lc,
+        );
+        cs.enforce(
+            || "last nonzero",
+            |lc| lc + z[2].get_variable() - (scalar(self.steps - 1), CS::one()),
+            |lc| lc + last_inverse.get_variable(),
+            |lc| lc + CS::one() - last.get_variable(),
         );
         let salt = Num::alloc(cs.namespace(|| "private salt"), || Ok(self.salt))?;
         chain = crate::hashchain::initialize_if(
@@ -326,11 +356,11 @@ impl StepCircuit<F> for EditCircuit {
 
         let mut old_increments = vec![z[0].clone()];
         let mut new_increments = vec![z[1].clone()];
-        // 始终生成全部 32 个槽位的约束；未启用的槽位仍存在，保证步骤形状一致。
+        // 始终生成全部 BLOCK 个槽位的约束，保证步骤形状一致。
         for slot in 0..BLOCK {
             let mut slot_cs = cs.namespace(|| format!("slot {slot}"));
             // active = sum(lengths[slot+1..])，等价于“有效长度 > 当前槽位编号”。
-            // 例如长度为 2 时，32 个槽位中前两个 active 为 1，其余 30 个为 0。
+            // 例如长度为 2 时，只有前两个 active 为 1。
             let active = sum(slot_cs.namespace(|| "active"), &lengths[slot + 1..], 0)?;
             let old_enabled = active.mul(slot_cs.namespace(|| "old enabled"), &reads_old)?;
             let new_enabled = active.mul(slot_cs.namespace(|| "new enabled"), &reads_new)?;
@@ -353,22 +383,31 @@ impl StepCircuit<F> for EditCircuit {
                 &new_char,
                 &row[2 + slot],
             );
-            // keep 和 delete 消费的字节进入链，insert 和填充槽保持链不变。
-            chain = crate::hashchain::absorb_if(
-                slot_cs.namespace(|| "source hashchain"),
-                &chain,
-                &old_char,
-                &old_enabled,
-            )?;
             old_increments.push(old_enabled);
-            target_chain = crate::hashchain::target_absorb_if(
-                slot_cs.namespace(|| "target hashchain"),
-                &target_chain,
-                &new_char,
-                &new_enabled,
-            )?;
             new_increments.push(new_enabled);
         }
+        let (source_hash, source_pending, source_count) = crate::hashchain::packed_stream(
+            cs.namespace(|| "source packed hash"),
+            chain,
+            z[10].clone(),
+            z[11].clone(),
+            &old,
+            &old_increments[1..],
+            &last,
+            false,
+        )?;
+        let (target_hash, target_pending, target_count) = crate::hashchain::packed_stream(
+            cs.namespace(|| "target packed hash"),
+            target_chain,
+            z[12].clone(),
+            z[13].clone(),
+            &new,
+            &new_increments[1..],
+            &last,
+            true,
+        )?;
+        chain = source_hash;
+        target_chain = target_hash;
         // 累加实际启用的读操作：填充槽位不会推进文本游标。
         // 每次都消费一个编辑块，因此操作游标固定加 1（keep(0) 也如此）。
         let mut next = z.to_vec();
@@ -381,9 +420,12 @@ impl StepCircuit<F> for EditCircuit {
         // 公开承诺和原文长度保持不变；只更新三个游标和三条链。
         enforce_source_bound(cs.namespace(|| "script bound"), &next[2], self.steps)?;
         next[7] = script_chain;
-        let last = next.len() - 1;
-        next[last] = chain;
+        next[9] = chain;
         next[5] = target_chain;
+        next[10] = source_pending;
+        next[11] = source_count;
+        next[12] = target_pending;
+        next[13] = target_count;
         Ok(next)
     }
 }
@@ -447,6 +489,94 @@ mod tests {
     }
 
     #[test]
+    fn full_block_insert_and_script_tail_are_bound() {
+        let inserted: Vec<u8> = (0..BLOCK as u8).collect();
+        let tape = [Edit::Insert(inserted.clone())];
+        let (mut c, z0) =
+            EditCircuit::statement(0, &inserted, &tape, hashchain::commitment(b"", F::from(7)));
+        c.set_salt(F::from(7));
+        c.set_edit_step(&tape[0]);
+        c.set_target_step(&inserted, 0, &tape[0]).unwrap();
+        let (out, ok, _) = step(&c, &z0);
+        assert!(ok && c.completed(&z0, &out));
+        // 修改末尾槽，即使文本跟着变，公开的脚本承诺也不能匹配。
+        c.operation_block[BLOCK + 1] = F::from(255);
+        c.target_block[BLOCK - 1] = F::from(255);
+        let mut changed_target = inserted;
+        changed_target[BLOCK - 1] = 255;
+        let mut changed_z0 = z0.clone();
+        changed_z0[4] = hashchain::target_commitment(&changed_target);
+        let (out, ok, _) = step(&c, &changed_z0);
+        assert!(ok && !c.completed(&changed_z0, &out));
+    }
+
+    #[test]
+    fn operations_cross_128_byte_block_boundary() {
+        let source: Vec<u8> = (0..=255).cycle().take(145).collect();
+        let inserted: Vec<u8> = (0..=255).rev().take(129).collect();
+        let mut target = source[..127].to_vec();
+        target.extend_from_slice(&inserted);
+        target.extend_from_slice(&source[129..]);
+        let edits = [
+            Edit::Keep(127),
+            Edit::Delete(2),
+            Edit::Insert(inserted),
+            Edit::Keep(16),
+        ];
+        assert!(execute(
+            &source,
+            &target,
+            &edits,
+            hashchain::commitment(&source, F::from(7)),
+            true
+        ));
+    }
+
+    #[test]
+    fn packed_hash_crosses_edit_boundaries_and_hides_tail() {
+        let source: Vec<u8> = (0..35).collect();
+        let salt = F::from(7);
+        let commitment = hashchain::commitment(&source, salt);
+        assert!(execute(
+            &source,
+            &source,
+            &[Edit::Keep(35)],
+            commitment,
+            false
+        ));
+        assert!(execute(
+            &source,
+            &source,
+            &[Edit::Keep(3), Edit::Keep(13), Edit::Keep(1), Edit::Keep(18)],
+            commitment,
+            false
+        ));
+        let mut target = source[..3].to_vec();
+        target.extend_from_slice(&source[5..]);
+        assert!(execute(
+            &source,
+            &target,
+            &[Edit::Keep(3), Edit::Delete(2), Edit::Keep(30)],
+            commitment,
+            true
+        ));
+        assert_ne!(
+            hashchain::commitment(&[1, 2], salt),
+            hashchain::commitment(&[1, 2, 0], salt)
+        );
+        for n in [0, 1, 15, 16, 17, 31, 32, 33] {
+            let bytes = &source[..n];
+            assert!(execute(
+                bytes,
+                bytes,
+                &[Edit::Keep(n)],
+                hashchain::commitment(bytes, salt),
+                false
+            ));
+        }
+    }
+
+    #[test]
     fn script_chain_binds_order_padding_and_complete_sequence() {
         let source = b"abc";
         let tape = [Edit::Delete(1), Edit::Delete(2)];
@@ -476,8 +606,8 @@ mod tests {
         }
         let (a, za) = EditCircuit::statement(3, b"", &tape[..1], F::ZERO);
         let (b, zb) = EditCircuit::statement(3, b"", &vec![Edit::Delete(1); 128], F::ZERO);
-        assert_eq!(za.len(), 10);
-        assert_eq!(zb.len(), 10);
+        assert_eq!(za.len(), 14);
+        assert_eq!(zb.len(), 14);
         assert_eq!(step(&a, &za).2, step(&b, &zb).2);
     }
 
@@ -637,7 +767,7 @@ mod tests {
         let (a, za) = EditCircuit::statement(32, &[0; 32], &tape, F::ZERO);
         let (b, zb) = EditCircuit::statement(32, &[0; 2048], &tape, F::ZERO);
         assert_eq!(a.arity(), b.arity());
-        assert_eq!(a.arity(), 10);
+        assert_eq!(a.arity(), 14);
         assert_eq!(step(&a, &za).2, step(&b, &zb).2);
     }
 }
